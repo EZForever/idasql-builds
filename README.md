@@ -48,6 +48,39 @@ not publish) are rebuilt and released by the next scheduled run.
 Four-component tags such as `idasql v0.0.18.1` are skipped while `idasql-skills` has no
 `v0.0.18.1` release, because tags must match exactly.
 
+## Running it in your repository
+
+No personal access token and no repository secret is required.
+
+- **Upstream reads** (`idasql`, `idasql-skills`, the IDA SDK, and the dependency clones) are
+  public and are fetched anonymously: the workflow calls `https://api.github.com` with plain
+  `curl` and clones with plain `git`. The job token is scoped to this repository only, and a
+  cross-repository API call made with it returns 404 even for public data, so it is not used
+  there.
+- **This repository's releases** use the automatic `GITHUB_TOKEN` (`GH_TOKEN`/`GH_REPO` are set
+  from `github.token` and `github.repository`); the release job requests
+  `permissions: contents: write`.
+
+What the repository needs:
+
+1. Actions enabled, and this workflow on the **default branch** — both `schedule` and
+   `workflow_dispatch` only run from there.
+2. *Settings → Actions → General → Workflow permissions*: the default token may stay
+   read-only, because the release job asks for `contents: write` explicitly. If your
+   organization enforces a policy that forbids that, the release step fails with 403 and the
+   artifact is still uploaded; allow write for this repository's workflows to publish.
+3. Nothing else. A private repository works too (Actions minutes apply, Windows runners are
+   billed at twice the rate); upstream repositories remain public either way.
+
+Optional: repository variable `IDASQL_IDA_VERSION` (Settings → Secrets and variables →
+Actions → Variables) to change the default IDA version. There are no secrets to add.
+
+If you use a fork, enable Actions in the fork and expect scheduled runs to be disabled until
+you do; GitHub also disables schedule triggers after 60 days without repository activity.
+
+A release created with `GITHUB_TOKEN` does not trigger `on: release` workflows in this
+repository — that is GitHub's standard behavior, not a misconfiguration.
+
 ## Manual runs
 
 | Input | Default | Meaning |

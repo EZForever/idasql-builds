@@ -1,4 +1,4 @@
-﻿name: build-idasql-package
+name: build-idasql-package
 
 # Builds a Windows x86_64 IDASQL package for one IDA version and packages it
 # with the agent prompts and the matching idasql-skills bundle.
@@ -90,6 +90,21 @@ jobs:
 
           output is_manual "$MANUAL"
 
+          # idasql and idasql-skills are public, while GH_TOKEN is scoped to this
+          # repository: a cross-repository API call made with that token returns
+          # 404 even for public data. Read upstream anonymously and keep the
+          # token for this repository's own releases.
+          api_root="https://api.github.com"
+          api_get() {
+            curl -fsSL -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' "$1"
+          }
+          api_status() {
+            curl -sS -o /dev/null -w '%{http_code}' \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' "$1"
+          }
+
           ida_version="${INPUT_IDA_VERSION:-$DEFAULT_IDA_VERSION}"
           if [[ ! "$ida_version" =~ ^[0-9]+\.[0-9]+$ ]]; then
             echo "::error::invalid IDA version '${ida_version}'"
@@ -100,7 +115,11 @@ jobs:
           if [[ -n "${INPUT_IDASQL_TAG:-}" ]]; then
             tag="$INPUT_IDASQL_TAG"
           else
-            tag="$(gh api "repos/${IDASQL_REPOSITORY}/releases/latest" --jq .tag_name)"
+            if ! latest_json="$(api_get "${api_root}/repos/${IDASQL_REPOSITORY}/releases/latest")"; then
+              echo "::error::could not read the latest release of ${IDASQL_REPOSITORY}"
+              exit 1
+            fi
+            tag="$(jq -r '.tag_name // empty' <<<"$latest_json")"
           fi
           if [[ ! "$tag" =~ ^v[0-9]+(\.[0-9]+)+$ ]]; then
             echo "::error::unexpected idasql release tag '${tag}'"
@@ -141,14 +160,18 @@ jobs:
           fi
 
           # The skills bundle must have a release with the very same tag.
-          if ! gh release view "$tag" -R "$SKILLS_REPOSITORY" >/dev/null 2>&1; then
-            skip "idasql-skills has no release for ${tag}"
+          if ! status="$(api_status "${api_root}/repos/${SKILLS_REPOSITORY}/releases/tags/${tag}")"; then
+            echo "::error::could not query the releases of ${SKILLS_REPOSITORY}"
+            exit 1
+          fi
+          if [[ "$status" != "200" ]]; then
+            skip "idasql-skills has no release for ${tag} (HTTP ${status})"
           fi
 
           # Read the reviewed revision lock from the release tag itself.
           if ! lock_json="$(
-            gh api "repos/${IDASQL_REPOSITORY}/contents/.github/release-revisions.json?ref=${tag}" \
-              --jq .content | base64 --decode
+            api_get "${api_root}/repos/${IDASQL_REPOSITORY}/contents/.github/release-revisions.json?ref=${tag}" \
+              | jq -r '.content' | base64 --decode
           )"; then
             echo "::error::could not read .github/release-revisions.json from ${tag}"
             exit 1
