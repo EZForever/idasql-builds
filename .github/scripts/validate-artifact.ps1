@@ -123,13 +123,41 @@ function Read-PeImportTable {
     }
 }
 
-# Every Release configuration of every generated project must request the
-# dynamically linked CRT. A statically linked build records MultiThreaded.
+# Every Release configuration of every CMake-generated project must request the
+# dynamically linked CRT. A statically linked target records plain MultiThreaded.
+#
+# FetchContent materializes fetched sources inside the build tree under
+# _deps/<name>-src, and some of those sources ship their own checked-in Visual
+# Studio projects (zlib's contrib/vstudio keeps zlibstat.vcxproj, zlibvc.vcxproj,
+# miniunz, minizip, testzlib and testzlibdll). Those files are not part of this
+# build, so they are counted and ignored instead of failing the run.
 function Get-ReleaseRuntimeLibraries {
     param([string]$BuildDirectory)
 
-    $projects = @(Get-ChildItem -LiteralPath $BuildDirectory -Recurse -Filter '*.vcxproj' -File)
-    Assert-True ($projects.Count -gt 0) "no .vcxproj files found under $BuildDirectory"
+    $allProjects = @(Get-ChildItem -LiteralPath $BuildDirectory -Recurse -Filter '*.vcxproj' -File)
+    $projects = New-Object System.Collections.Generic.List[object]
+    $vendored = 0
+    foreach ($candidate in $allProjects) {
+        $relative = ($candidate.FullName.Substring($BuildDirectory.Length)) -replace '^[\\/]+', ''
+        $segments = @($relative -split '[\\/]')
+        $isVendoredSource = $false
+        for ($i = 0; $i -lt ($segments.Count - 1); $i++) {
+            if (($segments[$i] -eq '_deps') -and ($segments[$i + 1] -like '*-src')) {
+                $isVendoredSource = $true
+                break
+            }
+        }
+        if ($isVendoredSource) {
+            $vendored++
+            continue
+        }
+        $projects.Add([pscustomobject]@{
+            Path     = $relative
+            FullName = $candidate.FullName
+        })
+    }
+
+    Assert-True ($projects.Count -gt 0) "no CMake-generated .vcxproj files found under $BuildDirectory"
 
     $settings = New-Object System.Collections.Generic.List[object]
     foreach ($project in $projects) {
@@ -142,13 +170,19 @@ function Get-ReleaseRuntimeLibraries {
             $values = [regex]::Matches($group.Groups['body'].Value, '<RuntimeLibrary>(?<value>[^<]+)</RuntimeLibrary>')
             foreach ($value in $values) {
                 $settings.Add([pscustomobject]@{
-                    Project = $project.Name
+                    Project = $project.Path
                     Value   = $value.Groups['value'].Value
                 })
             }
         }
     }
-    return $settings.ToArray()
+
+    $settingsArray = $settings.ToArray()
+    return [pscustomobject]@{
+        Settings  = $settingsArray
+        Generated = $projects.Count
+        Vendored  = $vendored
+    }
 }
 
 $artifact = (Resolve-Path -LiteralPath $ArtifactDir).Path
@@ -180,9 +214,14 @@ if (Test-Path -LiteralPath (Join-Path $artifact 'plugin/ida-plugin.json')) {
     Write-Warning 'plugin/ida-plugin.json is present; this package intentionally ships only idasql.dll'
 }
 
-$runtimeSettings = @(Get-ReleaseRuntimeLibraries -BuildDirectory $build)
+$runtime = Get-ReleaseRuntimeLibraries -BuildDirectory $build
+$runtimeSettings = @($runtime.Settings)
 Assert-True ($runtimeSettings.Count -gt 0) "no RuntimeLibrary setting found for Release under $build"
-$staticSettings = @($runtimeSettings | Where-Object { $_.Value -ne 'MultiThreadedDLL' })
+$staticSettings = @(
+    $runtimeSettings |
+        Where-Object { $_.Value -ne 'MultiThreadedDLL' } |
+        Sort-Object Project, Value -Unique
+)
 Assert-True ($staticSettings.Count -eq 0) (
     "the Release configuration still links the CRT statically:`n  " +
     (($staticSettings | ForEach-Object { "$($_.Project): $($_.Value)" }) -join "`n  "))
@@ -205,7 +244,8 @@ $lines = @(
     "artifact:      $artifact"
     "binaries:      $($binaries -join ', ') (x86_64)"
     "version:       $BinaryVersion"
-    "Release CRT:   MultiThreadedDLL ($($runtimeSettings.Count) project settings)"
+    "Release CRT:   MultiThreadedDLL ($($runtimeSettings.Count) settings in $($runtime.Generated) generated projects)"
+    "ignored:       $($runtime.Vendored) checked-in .vcxproj files inside _deps/*-src"
 )
 foreach ($relative in $binaries) {
     $runtimeImports = @($importsByBinary[$relative] | Where-Object { $_ -match '^(VCRUNTIME|MSVCP|ucrtbase|api-ms-win-crt-)' })
@@ -222,7 +262,7 @@ if ($env:GITHUB_STEP_SUMMARY) {
         '| Four directories | pass |'
         '| PE machine x86_64 | pass |'
         "| Version $BinaryVersion in both binaries | pass |"
-        "| Release CRT MultiThreadedDLL ($($runtimeSettings.Count) settings) | pass |"
+        "| Release CRT MultiThreadedDLL ($($runtimeSettings.Count) settings in $($runtime.Generated) projects) | pass |"
         '| VCRUNTIME140.dll imported by both binaries | pass |'
     )
     Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary

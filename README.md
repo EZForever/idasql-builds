@@ -145,9 +145,16 @@ The patch is applied to the throwaway checkout only; nothing is upstreamed.
 - `cli`, `plugin`, `prompts` and `skills` exist and are non-empty;
 - `idasql.exe` and `idasql.dll` are x86_64 PE files;
 - both binaries contain the version from `idasql_version.hpp`;
-- every Release configuration in the generated `.vcxproj` files requests
+- every Release configuration in the **CMake-generated** `.vcxproj` files requests
   `MultiThreadedDLL` (a statically linked target says plain `MultiThreaded`);
 - both binaries import `VCRUNTIME140.dll`, which a static-CRT build never does.
+
+Checked-in Visual Studio projects that ship *inside* fetched sources are not part of the
+build and are counted and ignored: zlib's `contrib/vstudio` keeps `zlibstat.vcxproj`,
+`zlibvc.vcxproj`, `miniunz`, `minizip`, `testzlib` and `testzlibdll` under
+`build/_deps/zlib_httplib-src`, and those files hardcode the static CRT. The real zlib
+targets (`zlibstatic`, `zlib` in `build/_deps/zlib_httplib-build`) do inherit the dynamic
+runtime and are checked.
 
 The import table is parsed directly, so the check does not depend on `dumpbin` being found.
 
