@@ -46,7 +46,7 @@ env:
 jobs:
   gate:
     name: Resolve release and decide
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
@@ -456,28 +456,22 @@ jobs:
 
           "SHA-256: $sha256" | Write-Host
 
-      - name: Upload the build artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ needs.gate.outputs.target_tag }}
-          path: artifact
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload the release package artifact
+      - name: Upload the release package
         uses: actions/upload-artifact@v7
         with:
           name: ${{ needs.gate.outputs.target_tag }}-package
           path: dist
           if-no-files-found: error
           retention-days: 30
+          # The archive inside is already compressed.
+          compression-level: 0
 
   release:
     name: Publish the GitHub release
     needs: [gate, build]
     if: needs.gate.outputs.should_build == 'true' && needs.gate.outputs.is_manual != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

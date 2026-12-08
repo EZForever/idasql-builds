@@ -26,9 +26,13 @@ idasql-v<idasql-version>-ida95-windows-x86_64/
 `plugin/` intentionally has no `ida-plugin.json`: the descriptor is only needed for HCLI
 packaging, not for the plugin to load.
 
-Every run that builds uploads the directory tree as a workflow artifact and a zip as
-`idasql-v<version>-ida95-windows-x86_64.zip`, together with `SHA256SUMS.txt` and
-`BUILD_INFO.json`.
+Every run that builds uploads the three release assets:
+
+| File | Purpose |
+|---|---|
+| `idasql-v<version>-ida95-windows-x86_64.zip` | the package above, ready to distribute |
+| `SHA256SUMS.txt` | SHA-256 of that zip |
+| `BUILD_INFO.json` | versions, commits and dependency revisions that produced it |
 
 ## When it runs, and when it does not
 
@@ -95,6 +99,10 @@ Because the watermark is the idasql version, switching to a different IDA versio
 release that was already built needs one manual run (which uploads an artifact without
 publishing); the daily run stays idle until the next idasql release.
 
+For the first run, use **Actions → build-idasql-package → Run workflow**: a manual run builds
+the current latest idasql release and uploads the artifact without publishing, which is the
+safest way to confirm the toolchain before a scheduled release.
+
 ## Release naming
 
 Tag and title:
@@ -117,7 +125,7 @@ every revision (idasql, idasql-skills, IDA SDK, ida-cmake, libxsql, fastmcpp).
    revisions from the lock.
 4. Build Release.
 5. Stage `cli`, `plugin`, `prompts` and `skills`.
-6. Validate, package, upload artifacts (and publish, on scheduled runs).
+6. Validate, package, upload the package artifact (and publish, on scheduled runs).
 
 No tests, provenance files, or the upstream release packaging script are used.
 
