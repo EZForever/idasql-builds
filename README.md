@@ -132,4 +132,3 @@ The import table is parsed directly, so the check does not depend on `dumpbin` b
 .github/scripts/validate-artifact.ps1  # package validation
 ```
 
-`references/` holds local clones used while developing this workflow and is ignored by git.
