@@ -1,0 +1,549 @@
+﻿name: build-idasql-package
+
+# Builds a Windows x86_64 IDASQL package for one IDA version and packages it
+# with the agent prompts and the matching idasql-skills bundle.
+#
+# Scheduled runs: build and release only when idasql has a release newer than
+# the newest release in this repository (and idasql-skills has a release with
+# the same tag). Otherwise the run stops without building.
+#
+# Manual runs: always build the latest published idasql release (or the tag
+# given as input) and upload the artifact, but never publish a release.
+#
+# The build deliberately links the C runtime dynamically (MultiThreadedDLL),
+# unlike the official idasql release builds, which link it statically.
+
+on:
+  schedule:
+    # Daily at 04:17 UTC (12:17 Asia/Shanghai).
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      ida_version:
+        description: "IDA version to build for (must exist in the release's release-revisions.json)"
+        type: string
+        default: "9.5"
+      idasql_tag:
+        description: "idasql release tag to build (empty = latest published release)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: idasql-package-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IDASQL_REPOSITORY: allthingsida/idasql
+  SKILLS_REPOSITORY: allthingsida/idasql-skills
+  IDA_SDK_REPOSITORY: HexRaysSA/ida-sdk
+  GH_TOKEN: ${{ github.token }}
+  # Lets gh address this repository without a checkout (the release job has none).
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  gate:
+    name: Resolve release and decide
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      reason: ${{ steps.resolve.outputs.reason }}
+      is_manual: ${{ steps.resolve.outputs.is_manual }}
+      idasql_tag: ${{ steps.resolve.outputs.idasql_tag }}
+      idasql_version: ${{ steps.resolve.outputs.idasql_version }}
+      ida_version: ${{ steps.resolve.outputs.ida_version }}
+      ida_compact: ${{ steps.resolve.outputs.ida_compact }}
+      sdk_ref: ${{ steps.resolve.outputs.sdk_ref }}
+      sdk_sha: ${{ steps.resolve.outputs.sdk_sha }}
+      ida_cmake_sha: ${{ steps.resolve.outputs.ida_cmake_sha }}
+      libxsql_sha: ${{ steps.resolve.outputs.libxsql_sha }}
+      fastmcpp_sha: ${{ steps.resolve.outputs.fastmcpp_sha }}
+      target_tag: ${{ steps.resolve.outputs.target_tag }}
+    steps:
+      - name: Decide whether this run builds
+        id: resolve
+        shell: bash
+        env:
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+          INPUT_IDA_VERSION: ${{ inputs.ida_version }}
+          INPUT_IDASQL_TAG: ${{ inputs.idasql_tag }}
+          DEFAULT_IDA_VERSION: ${{ vars.IDASQL_IDA_VERSION || '9.5' }}
+        run: |
+          set -euo pipefail
+
+          output() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+
+          skip() {
+            output should_build false
+            output reason "$1"
+            {
+              echo "## Skipped"
+              echo ""
+              echo "$1"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Skipping: $1"
+            exit 0
+          }
+
+          output is_manual "$MANUAL"
+
+          ida_version="${INPUT_IDA_VERSION:-$DEFAULT_IDA_VERSION}"
+          if [[ ! "$ida_version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::invalid IDA version '${ida_version}'"
+            exit 1
+          fi
+          ida_compact="${ida_version//./}"
+
+          if [[ -n "${INPUT_IDASQL_TAG:-}" ]]; then
+            tag="$INPUT_IDASQL_TAG"
+          else
+            tag="$(gh api "repos/${IDASQL_REPOSITORY}/releases/latest" --jq .tag_name)"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error::unexpected idasql release tag '${tag}'"
+            exit 1
+          fi
+          version="${tag#v}"
+          target_tag="idasql-${tag}-ida${ida_compact}-windows-x86_64"
+
+          output idasql_tag "$tag"
+          output idasql_version "$version"
+          output ida_version "$ida_version"
+          output ida_compact "$ida_compact"
+          output target_tag "$target_tag"
+
+          # Scheduled runs only build a release that is newer than the newest
+          # release already published by this repository.
+          if [[ "$MANUAL" != "true" ]]; then
+            if gh release view "$target_tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              skip "already released ${target_tag}"
+            fi
+            if ! releases="$(
+              gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+                --jq '.[].tagName'
+            )"; then
+              echo "::error::could not list the releases of ${GITHUB_REPOSITORY}"
+              exit 1
+            fi
+            mapfile -t built_versions < <(
+              printf '%s\n' "$releases" \
+                | sed -nE 's/^idasql-v(.+)-ida[0-9]+-windows-x86_64$/\1/p'
+            )
+            if (( ${#built_versions[@]} > 0 )); then
+              newest="$(printf '%s\n' "${built_versions[@]}" "$version" | sort -V | tail -n 1)"
+              if [[ "$newest" != "$version" ]]; then
+                skip "upstream latest ${version} is not newer than the last build ${newest}"
+              fi
+            fi
+          fi
+
+          # The skills bundle must have a release with the very same tag.
+          if ! gh release view "$tag" -R "$SKILLS_REPOSITORY" >/dev/null 2>&1; then
+            skip "idasql-skills has no release for ${tag}"
+          fi
+
+          # Read the reviewed revision lock from the release tag itself.
+          if ! lock_json="$(
+            gh api "repos/${IDASQL_REPOSITORY}/contents/.github/release-revisions.json?ref=${tag}" \
+              --jq .content | base64 --decode
+          )"; then
+            echo "::error::could not read .github/release-revisions.json from ${tag}"
+            exit 1
+          fi
+          sdk_ref="$(jq -r --arg ida "$ida_version" '.ida_sdks[$ida].ref // empty' <<<"$lock_json")"
+          sdk_sha="$(jq -r --arg ida "$ida_version" '.ida_sdks[$ida].sha // empty' <<<"$lock_json")"
+          if [[ -z "$sdk_ref" || -z "$sdk_sha" ]]; then
+            echo "::error::${tag} does not define an IDA ${ida_version} SDK in .github/release-revisions.json"
+            exit 1
+          fi
+          ida_cmake_sha="$(jq -r '.dependencies.ida_cmake.sha' <<<"$lock_json")"
+          libxsql_sha="$(jq -r '.dependencies.libxsql.sha' <<<"$lock_json")"
+          fastmcpp_sha="$(jq -r '.dependencies.fastmcpp.sha' <<<"$lock_json")"
+
+          output should_build true
+          output reason "building ${target_tag}"
+          output sdk_ref "$sdk_ref"
+          output sdk_sha "$sdk_sha"
+          output ida_cmake_sha "$ida_cmake_sha"
+          output libxsql_sha "$libxsql_sha"
+          output fastmcpp_sha "$fastmcpp_sha"
+
+          trigger="scheduled"
+          if [[ "$MANUAL" == "true" ]]; then
+            trigger="manual"
+          fi
+          {
+            echo "## Build plan"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Trigger | ${trigger} |"
+            echo "| idasql | ${tag} |"
+            echo "| idasql-skills | ${tag} |"
+            echo "| IDA | ${ida_version} (${sdk_ref}) |"
+            echo "| Release tag | ${target_tag} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build (IDA ${{ needs.gate.outputs.ida_version }}, windows-x86_64)
+    needs: gate
+    if: needs.gate.outputs.should_build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the build scripts
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Clone idasql and idasql-skills at the release tag
+        env:
+          IDASQL_TAG: ${{ needs.gate.outputs.idasql_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'src' | Out-Null
+          git clone --depth 1 --branch $env:IDASQL_TAG "https://github.com/$env:IDASQL_REPOSITORY.git" 'src/idasql'
+          if ($LASTEXITCODE -ne 0) { throw 'git clone of idasql failed' }
+          git clone --depth 1 --branch $env:IDASQL_TAG "https://github.com/$env:SKILLS_REPOSITORY.git" 'src/idasql-skills'
+          if ($LASTEXITCODE -ne 0) { throw 'git clone of idasql-skills failed' }
+
+      - name: Check out the pinned IDA SDK
+        env:
+          SDK_REF: ${{ needs.gate.outputs.sdk_ref }}
+          SDK_SHA: ${{ needs.gate.outputs.sdk_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git init 'ida-sdk' | Out-Null
+          git -C 'ida-sdk' remote add origin "https://github.com/$env:IDA_SDK_REPOSITORY.git"
+          git -C 'ida-sdk' fetch --depth 1 origin $env:SDK_REF
+          if ($LASTEXITCODE -ne 0) { throw "could not fetch IDA SDK $($env:SDK_REF)" }
+          git -C 'ida-sdk' checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'could not check out the IDA SDK' }
+          $actual = (git -C 'ida-sdk' rev-parse HEAD).Trim()
+          if ($actual -ne $env:SDK_SHA) {
+            throw "IDA SDK resolved to $actual, expected $($env:SDK_SHA)"
+          }
+
+      - name: Cross-check the reviewed revision lock and read the version
+        env:
+          IDA_VERSION: ${{ needs.gate.outputs.ida_version }}
+          IDASQL_VERSION: ${{ needs.gate.outputs.idasql_version }}
+          SDK_REF: ${{ needs.gate.outputs.sdk_ref }}
+          SDK_SHA: ${{ needs.gate.outputs.sdk_sha }}
+          IDA_CMAKE_SHA: ${{ needs.gate.outputs.ida_cmake_sha }}
+          LIBXSQL_SHA: ${{ needs.gate.outputs.libxsql_sha }}
+          FASTMCPP_SHA: ${{ needs.gate.outputs.fastmcpp_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lock = Get-Content -Raw -LiteralPath 'src/idasql/.github/release-revisions.json' | ConvertFrom-Json
+          $sdk = $lock.ida_sdks.PSObject.Properties[$env:IDA_VERSION]
+          if ($null -eq $sdk) { throw "no reviewed IDA $($env:IDA_VERSION) SDK in the lock" }
+          if ($sdk.Value.ref -ne $env:SDK_REF) { throw "lock SDK ref $($sdk.Value.ref) does not match $($env:SDK_REF)" }
+          if ($sdk.Value.sha -ne $env:SDK_SHA) { throw "lock SDK SHA $($sdk.Value.sha) does not match $($env:SDK_SHA)" }
+          if ($lock.dependencies.ida_cmake.sha -ne $env:IDA_CMAKE_SHA) { throw 'ida-cmake revision changed between resolve and build' }
+          if ($lock.dependencies.libxsql.sha -ne $env:LIBXSQL_SHA) { throw 'libxsql revision changed between resolve and build' }
+          if ($lock.dependencies.fastmcpp.sha -ne $env:FASTMCPP_SHA) { throw 'fastmcpp revision changed between resolve and build' }
+
+          $header = Get-Content -Raw -LiteralPath 'src/idasql/src/common/idasql_version.hpp'
+          $match = [regex]::Match($header, '#define\s+IDASQL_VERSION_STRING\s+"([^"]+)"')
+          if (-not $match.Success) { throw 'could not read IDASQL_VERSION_STRING' }
+          $binaryVersion = $match.Groups[1].Value
+          if ($binaryVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw "unexpected IDASQL_VERSION_STRING '$binaryVersion'"
+          }
+          if ($binaryVersion -ne $env:IDASQL_VERSION) {
+            Write-Warning "release tag $($env:IDASQL_VERSION) reports version $binaryVersion in idasql_version.hpp"
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "BINARY_VERSION=$binaryVersion"
+          "IDA $($env:IDA_VERSION), SDK $($env:SDK_REF), idasql $binaryVersion" | Write-Host
+
+      - name: Configure with the dynamically linked CRT
+        env:
+          IDA_VERSION: ${{ needs.gate.outputs.ida_version }}
+          IDA_CMAKE_SHA: ${{ needs.gate.outputs.ida_cmake_sha }}
+          LIBXSQL_SHA: ${{ needs.gate.outputs.libxsql_sha }}
+          FASTMCPP_SHA: ${{ needs.gate.outputs.fastmcpp_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          $cmakeLists = Join-Path $root 'src/idasql/CMakeLists.txt'
+          $lines = @(Get-Content -LiteralPath $cmakeLists)
+          $needle = 'find_package(idasdk REQUIRED)'
+          $index = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i].Trim() -eq $needle) { $index = $i; break }
+          }
+          if ($index -lt 0) { throw "could not find '$needle' in $cmakeLists" }
+          if (@($lines | Where-Object { $_ -match 'x-idasql-build' }).Count -gt 0) {
+            throw 'the CMakeLists.txt dynamic CRT patch is already applied'
+          }
+
+          # ida-cmake/cmake/platform.cmake pins CMAKE_MSVC_RUNTIME_LIBRARY to the
+          # static CRT (MultiThreaded) inside this directory's scope, so a -D on
+          # the command line is shadowed. Re-assert it before any compiled target
+          # is created.
+          $insert = @(
+            ''
+            '# x-idasql-build: force the dynamically linked CRT.'
+            '# ida-cmake pins CMAKE_MSVC_RUNTIME_LIBRARY to the static CRT in this scope,'
+            '# so the cache value from the command line is shadowed. Re-assert it here,'
+            '# before libxsql, fastmcpp and the idasql targets are created.'
+            'if(MSVC AND IDASQL_MSVC_RUNTIME_LIBRARY)'
+            '    set(CMAKE_MSVC_RUNTIME_LIBRARY "${IDASQL_MSVC_RUNTIME_LIBRARY}")'
+            '    message(STATUS "idasql: MSVC runtime library ${CMAKE_MSVC_RUNTIME_LIBRARY}")'
+            'endif()'
+          )
+          $patched = @()
+          if ($index -gt 0) { $patched += $lines[0..($index - 1)] }
+          $patched += $lines[$index]
+          $patched += $insert
+          if ($index -lt ($lines.Count - 1)) { $patched += $lines[($index + 1)..($lines.Count - 1)] }
+          Set-Content -LiteralPath $cmakeLists -Value $patched -Encoding utf8
+
+          New-Item -ItemType Directory -Force -Path (Join-Path $root 'stage') | Out-Null
+
+          & cmake -S (Join-Path $root 'src/idasql') -B (Join-Path $root 'build') `
+            -G 'Visual Studio 17 2022' -A x64 `
+            "-DIDASDK=$(Join-Path $root 'ida-sdk')" `
+            "-DIDABIN=$(Join-Path $root 'stage')" `
+            "-DIDASQL_TARGET_IDA_VERSION=$env:IDA_VERSION" `
+            '-DIDASQL_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL' `
+            "-DIDASQL_IDA_CMAKE_GIT_TAG=$env:IDA_CMAKE_SHA" `
+            "-DIDASQL_LIBXSQL_GIT_TAG=$env:LIBXSQL_SHA" `
+            "-DIDASQL_FASTMCPP_GIT_TAG=$env:FASTMCPP_SHA" `
+            '-DIDASQL_BUILD_EXAMPLES=OFF' 2>&1 |
+            Tee-Object -FilePath (Join-Path $root 'configure.log')
+          if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
+
+          $configureLog = Get-Content -Raw -LiteralPath (Join-Path $root 'configure.log')
+          if ($configureLog -notmatch 'MSVC runtime library MultiThreadedDLL') {
+            throw 'the dynamic CRT override did not reach CMake'
+          }
+
+      - name: Build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          & cmake --build (Join-Path $root 'build') --config Release --parallel 2>&1 |
+            Tee-Object -FilePath (Join-Path $root 'build.log')
+          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+          if (Select-String -LiteralPath (Join-Path $root 'build.log') -Pattern 'LNK4098' -Quiet) {
+            throw 'the linker reported a CRT mismatch (LNK4098); the dynamic CRT override did not take'
+          }
+
+      - name: Stage the four directories
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          $artifact = Join-Path $root 'artifact'
+          Remove-Item -LiteralPath $artifact -Recurse -Force -ErrorAction SilentlyContinue
+          foreach ($name in 'cli', 'plugin', 'prompts', 'skills') {
+            New-Item -ItemType Directory -Force -Path (Join-Path $artifact $name) | Out-Null
+          }
+
+          Copy-Item -LiteralPath (Join-Path $root 'stage/idasql.exe') -Destination (Join-Path $artifact 'cli') -Force
+          Copy-Item -LiteralPath (Join-Path $root 'stage/plugins/idasql.dll') -Destination (Join-Path $artifact 'plugin') -Force
+
+          function Copy-Tree([string]$Source, [string]$Destination) {
+            if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
+              throw "missing source directory: $Source"
+            }
+            Get-ChildItem -LiteralPath $Source -Force | Copy-Item -Destination $Destination -Recurse -Force
+          }
+          Copy-Tree (Join-Path $root 'src/idasql/prompts') (Join-Path $artifact 'prompts')
+          Copy-Tree (Join-Path $root 'src/idasql-skills/plugins/idasql/skills') (Join-Path $artifact 'skills')
+
+          Get-ChildItem -LiteralPath $artifact -Recurse -File |
+            ForEach-Object { $_.FullName.Substring($artifact.Length + 1) } |
+            Sort-Object |
+            Write-Host
+
+      - name: Validate the staged package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          & (Join-Path $root '.github/scripts/validate-artifact.ps1') `
+            -ArtifactDir (Join-Path $root 'artifact') `
+            -BuildDir (Join-Path $root 'build') `
+            -BinaryVersion $env:BINARY_VERSION
+
+      - name: Package the release archive
+        env:
+          IDASQL_TAG: ${{ needs.gate.outputs.idasql_tag }}
+          IDASQL_VERSION: ${{ needs.gate.outputs.idasql_version }}
+          IDA_VERSION: ${{ needs.gate.outputs.ida_version }}
+          IDA_COMPACT: ${{ needs.gate.outputs.ida_compact }}
+          SDK_REF: ${{ needs.gate.outputs.sdk_ref }}
+          SDK_SHA: ${{ needs.gate.outputs.sdk_sha }}
+          IDA_CMAKE_SHA: ${{ needs.gate.outputs.ida_cmake_sha }}
+          LIBXSQL_SHA: ${{ needs.gate.outputs.libxsql_sha }}
+          FASTMCPP_SHA: ${{ needs.gate.outputs.fastmcpp_sha }}
+          TARGET_TAG: ${{ needs.gate.outputs.target_tag }}
+          SKILLS_TAG: ${{ needs.gate.outputs.idasql_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $root = (Get-Location).Path
+          $dist = Join-Path $root 'dist'
+          Remove-Item -LiteralPath $dist -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $assetName = "$env:TARGET_TAG.zip"
+          $zipPath = Join-Path $dist $assetName
+          $paths = @('cli', 'plugin', 'prompts', 'skills') | ForEach-Object {
+            Join-Path $root "artifact/$_"
+          }
+          Compress-Archive -Path $paths -DestinationPath $zipPath -CompressionLevel Optimal
+          $sha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha256  $assetName" | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding Ascii
+
+          $info = [ordered]@{
+            idasql        = [ordered]@{
+              tag     = $env:IDASQL_TAG
+              version = $env:IDASQL_VERSION
+              commit  = (git -C 'src/idasql' rev-parse HEAD).Trim()
+            }
+            idasql_skills = [ordered]@{
+              tag    = $env:SKILLS_TAG
+              commit = (git -C 'src/idasql-skills' rev-parse HEAD).Trim()
+            }
+            ida           = [ordered]@{
+              version = $env:IDA_VERSION
+              sdk_ref = $env:SDK_REF
+              sdk_sha = $env:SDK_SHA
+            }
+            dependencies  = [ordered]@{
+              ida_cmake = $env:IDA_CMAKE_SHA
+              libxsql   = $env:LIBXSQL_SHA
+              fastmcpp  = $env:FASTMCPP_SHA
+            }
+            crt           = 'dynamic (MultiThreadedDLL)'
+            asset         = [ordered]@{
+              name   = $assetName
+              sha256 = $sha256
+            }
+          }
+          $info | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dist 'BUILD_INFO.json') -Encoding utf8
+
+          "SHA-256: $sha256" | Write-Host
+
+      - name: Upload the build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.gate.outputs.target_tag }}
+          path: artifact
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload the release package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.gate.outputs.target_tag }}-package
+          path: dist
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish the GitHub release
+    needs: [gate, build]
+    if: needs.gate.outputs.should_build == 'true' && needs.gate.outputs.is_manual != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release package
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.gate.outputs.target_tag }}-package
+          path: dist
+
+      - name: Create the release
+        shell: bash
+        env:
+          TAG: ${{ needs.gate.outputs.target_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::warning::release $TAG already exists; nothing to publish"
+            exit 0
+          fi
+
+          info='dist/BUILD_INFO.json'
+          idasql_tag="$(jq -r '.idasql.tag' "$info")"
+          idasql_version="$(jq -r '.idasql.version' "$info")"
+          idasql_commit="$(jq -r '.idasql.commit' "$info")"
+          skills_tag="$(jq -r '.idasql_skills.tag' "$info")"
+          skills_commit="$(jq -r '.idasql_skills.commit' "$info")"
+          ida_version="$(jq -r '.ida.version' "$info")"
+          sdk_ref="$(jq -r '.ida.sdk_ref' "$info")"
+          sdk_sha="$(jq -r '.ida.sdk_sha' "$info")"
+          ida_cmake_sha="$(jq -r '.dependencies.ida_cmake' "$info")"
+          libxsql_sha="$(jq -r '.dependencies.libxsql' "$info")"
+          fastmcpp_sha="$(jq -r '.dependencies.fastmcpp' "$info")"
+          asset_name="$(jq -r '.asset.name' "$info")"
+          asset_sha="$(jq -r '.asset.sha256' "$info")"
+
+          cat > notes.md <<EOF
+          IDASQL ${idasql_version} for IDA ${ida_version} on Windows x86_64, built with a
+          dynamically linked C runtime and packaged with the agent prompts and the
+          matching agent skills.
+
+          Built by this repository from the upstream sources; it is not an official
+          idasql release.
+
+          | Component | Revision |
+          |---|---|
+          | idasql | ${idasql_tag} (${idasql_commit}) |
+          | idasql-skills | ${skills_tag} (${skills_commit}) |
+          | IDA SDK | ${sdk_ref} (${sdk_sha}) |
+          | ida-cmake | ${ida_cmake_sha} |
+          | libxsql | ${libxsql_sha} |
+          | fastmcpp | ${fastmcpp_sha} |
+
+          ## Package layout
+
+          | Directory | Contents |
+          |---|---|
+          | cli | idasql.exe |
+          | plugin | idasql.dll |
+          | prompts | idasql_agent.md and the rest of idasql's prompts |
+          | skills | the idasql agent skills from idasql-skills |
+
+          ## Install
+
+          1. Copy cli/idasql.exe next to IDA (or anywhere on PATH).
+          2. Copy plugin/idasql.dll into IDA's plugins directory.
+          3. Copy the skill folders from skills/ into the skills directory of your agent.
+          4. prompts/idasql_agent.md documents the SQL surface for an agent.
+
+          ## Requirements
+
+          - IDA ${ida_version} for Windows x86_64.
+          - The Microsoft Visual C++ 2015-2022 x64 redistributable: this build links
+            VCRUNTIME140.dll and MSVCP140.dll dynamically, unlike the official
+            idasql release builds, which link the C runtime statically.
+
+          ## Build
+
+          - windows-2022, Visual Studio 2022 (v143), Release, x86_64.
+          - Bundle: ${asset_name}
+          - SHA-256: ${asset_sha}
+
+          Upstream release notes: https://github.com/allthingsida/idasql/releases/tag/${idasql_tag}
+          EOF
+
+          gh release create "$TAG" \
+            "dist/${asset_name}" \
+            'dist/SHA256SUMS.txt' \
+            'dist/BUILD_INFO.json' \
+            --target "$GITHUB_SHA" \
+            --title "IDASQL ${idasql_version} for IDA ${ida_version} (Windows x86_64, dynamic CRT)" \
+            --notes-file notes.md \
+            --latest
